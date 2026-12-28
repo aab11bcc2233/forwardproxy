@@ -93,6 +93,7 @@ forward_proxy {
 	serve_pac /secret-proxy.pac
 
 	dial_timeout            30
+	idle_timeout            30m
 
 	max_idle_conns          50
 	max_idle_conns_per_host 2
@@ -208,6 +209,27 @@ forward_proxy {
   Sets timeout (in seconds) for establishing TCP connection to target website. Affects all requests.
 
   Default: 30 seconds.
+
+- `idle_timeout [duration]`
+  Closes a CONNECT tunnel that carries no data in either direction for
+  this long, reaping tunnels whose client went away without the close
+  propagating upstream. JSON: `"idle_timeout": "30m"`. Set to `0` to
+  disable. Closing is logged at Info level as
+  `closing idle CONNECT tunnel` with the target.
+
+  Default: 30 minutes.
+
+### UDP-over-TCP (UoT)
+
+Naive clients with sing-box UDP-over-TCP (`udp-over-tcp`) CONNECT to a
+magic destination (`sp.v2.udp-over-tcp.arpa:0`, legacy
+`sp.udp-over-tcp.arpa:0`) and frame datagrams in the stream. This fork
+decapsulates them: with a `socks5://` upstream they are forwarded via
+SOCKS5 UDP ASSOCIATE (so upstream routing rules still apply); with no
+upstream they are sent directly under the same ACL and `ports` checks;
+an HTTP(S) upstream is rejected. This is not MASQUE CONNECT-UDP.
+`idle_timeout` applies to UoT tunnels too; establishment and closing
+are logged at Info level.
 
 ### Pooling
 

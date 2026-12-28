@@ -35,6 +35,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -78,6 +79,16 @@ type Handler struct {
 	// How long to wait before timing out initial TCP connections.
 	DialTimeout caddy.Duration `json:"dial_timeout,omitempty"`
 
+	// How long a CONNECT tunnel may stay completely idle (no data in
+	// either direction) before both ends are closed. This reaps tunnels
+	// whose client went away without the close propagating, which would
+	// otherwise hold the upstream connection open forever. Unset means
+	// the default of 30m (above the longest common push heartbeat,
+	// FCM at roughly 15m, with margin; TCP keepalive probes are not
+	// visible at this layer and do not count as activity). Set to 0
+	// to disable. A pointer distinguishes unset from explicit 0.
+	IdleTimeout *caddy.Duration `json:"idle_timeout,omitempty"`
+
 	// Maximum number of idle connections to keep open, globally.
 	// Default: 50. Set to -1 for no limit.
 	// See https://pkg.go.dev/net/http#Transport.MaxIdleConns
@@ -115,6 +126,18 @@ func (Handler) CaddyModule() caddy.ModuleInfo {
 		ID:  "http.handlers.forward_proxy",
 		New: func() caddy.Module { return new(Handler) },
 	}
+}
+
+// idleTimeout resolves the configured idle timeout: unset is 30m,
+// explicit 0 (or negative, rejected in Caddyfile) disables it.
+func (h *Handler) idleTimeout() time.Duration {
+	if h.IdleTimeout == nil {
+		return 30 * time.Minute
+	}
+	if *h.IdleTimeout <= 0 {
+		return 0
+	}
+	return time.Duration(*h.IdleTimeout)
 }
 
 // Provision ensures that h is set up properly before use.
@@ -330,6 +353,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		if hostPort == "" {
 			hostPort = r.Host
 		}
+		// sing-box UDP-over-TCP: CONNECT to a magic destination carries
+		// framed datagrams, not a TCP stream to that host (port 0).
+		if connectHost, _, err := net.SplitHostPort(hostPort); err == nil {
+			if version := uotVersion(connectHost); version != 0 {
+				if r.ProtoMajor != 1 && len(h.AuthCredentials) > 0 {
+					if reader, _ := caddyhttp.IdleTimeoutsFromContext(r.Context()); reader != nil {
+						reader.Override(86400*time.Second, 0)
+					}
+				}
+				return h.serveUoT(w, r, version)
+			}
+		}
 		targetConn, err := h.dialContextCheckACL(ctx, "tcp", hostPort)
 		if err != nil {
 			return err
@@ -344,7 +379,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 
 		switch r.ProtoMajor {
 		case 1: // http1: hijack the whole flow
-			return serveHijack(w, targetConn)
+			return serveHijack(w, targetConn, h.idleTimeout(), h.logger)
 		case 2: // http2: keep reading from "request" and writing into same response
 			fallthrough
 		case 3:
@@ -356,7 +391,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 				}
 			}
 			defer r.Body.Close()
-			return dualStream(targetConn, r.Body, w, r.Header.Get("Padding") != "")
+			return dualStream(targetConn, r.Body, w, r.Header.Get("Padding") != "", h.idleTimeout(), h.logger)
 		}
 
 		panic("There was a check for http version, yet it's incorrect")
@@ -635,7 +670,7 @@ func serveHiddenPage(w http.ResponseWriter, authErr error) error {
 
 // Hijacks the connection from ResponseWriter, writes the response and proxies data between targetConn
 // and hijacked connection.
-func serveHijack(w http.ResponseWriter, targetConn net.Conn) error {
+func serveHijack(w http.ResponseWriter, targetConn net.Conn, idleTimeout time.Duration, logger *zap.Logger) error {
 	w.WriteHeader(http.StatusOK)
 	clientConn, brw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
@@ -647,7 +682,9 @@ func serveHijack(w http.ResponseWriter, targetConn net.Conn) error {
 	// snippet borrowed from `proxy` plugin
 	if n := brw.Reader.Buffered(); n > 0 {
 		rbuf, _ := brw.Peek(n)
-		_, _ = targetConn.Write(rbuf)
+		if err := writeFull(targetConn, rbuf); err != nil {
+			return fmt.Errorf("failed to forward buffered client data: %w", err)
+		}
 	}
 	err = brw.Flush()
 	if err != nil {
@@ -655,7 +692,7 @@ func serveHijack(w http.ResponseWriter, targetConn net.Conn) error {
 			fmt.Errorf("failed to flush to client: %v", err))
 	}
 
-	return dualStream(targetConn, clientConn, clientConn, false)
+	return dualStream(targetConn, clientConn, clientConn, false, idleTimeout, logger)
 }
 
 const (
@@ -668,7 +705,7 @@ const (
 // Copies data target->clientReader and clientWriter->target, and flushes as needed
 // Returns when clientWriter-> target stream is done.
 // Caddy should finish writing target -> clientReader.
-func dualStream(target net.Conn, clientReader io.ReadCloser, clientWriter io.Writer, padding bool) error {
+func dualStream(target net.Conn, clientReader io.ReadCloser, clientWriter io.Writer, padding bool, idleTimeout time.Duration, logger *zap.Logger) error {
 	stream := func(w io.Writer, r io.Reader, paddingType int) error {
 		// copy bytes from r to w
 		bufPtr := bufferPool.Get().(*[]byte)
@@ -682,12 +719,110 @@ func dualStream(target net.Conn, clientReader io.ReadCloser, clientWriter io.Wri
 		}
 		return _err
 	}
+	if idleTimeout > 0 {
+		activity := &idleActivity{}
+		activity.touch()
+		clientReader = &activityReadCloser{ReadCloser: clientReader, activity: activity}
+		target = &activityConn{Conn: target, activity: activity}
+		stop := make(chan struct{})
+		defer close(stop)
+		go activity.watchdog(idleTimeout, stop, func() {
+			if logger != nil {
+				logger.Info("closing idle CONNECT tunnel",
+					zap.String("target", target.RemoteAddr().String()),
+					zap.Duration("idle_timeout", idleTimeout))
+			}
+			// Closing both ends unblocks both copies. For HTTP/2 and
+			// HTTP/3 the client side is a stream: closing the request
+			// body and the target connection ends the tunnel even
+			// without a net.Conn deadline. This is independent of
+			// Caddy's read_body_idle override (24h for authenticated
+			// tunnels): that only stops Caddy killing the stream,
+			// this reaps tunnels idle beyond idle_timeout.
+			_ = target.Close()
+			_ = clientReader.Close()
+			if cw, ok := clientWriter.(io.Closer); ok {
+				_ = cw.Close()
+			}
+		})
+	}
 	if padding {
-		go stream(target, clientReader, RemovePadding)
+		go stream(target, clientReader, RemovePadding) //nolint: errcheck
 		return stream(clientWriter, target, AddPadding)
 	}
 	go stream(target, clientReader, NoPadding) //nolint: errcheck
 	return stream(clientWriter, target, NoPadding)
+}
+
+// idleActivity tracks the last time tunnel data moved in either direction.
+type idleActivity struct {
+	last atomic.Int64 // unix nano
+}
+
+func (a *idleActivity) touch() { a.last.Store(time.Now().UnixNano()) }
+
+func (a *idleActivity) watchdog(idleTimeout time.Duration, stop <-chan struct{}, closeBoth func()) {
+	interval := idleTimeout / 4
+	if interval > 30*time.Second {
+		interval = 30 * time.Second
+	}
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case now := <-ticker.C:
+			if now.UnixNano()-a.last.Load() >= int64(idleTimeout) {
+				closeBoth()
+				return
+			}
+		}
+	}
+}
+
+type activityReadCloser struct {
+	io.ReadCloser
+	activity *idleActivity
+}
+
+func (r *activityReadCloser) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 {
+		r.activity.touch()
+	}
+	return n, err
+}
+
+type activityConn struct {
+	net.Conn
+	activity *idleActivity
+}
+
+func (c *activityConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.activity.touch()
+	}
+	return n, err
+}
+
+// writeFull writes all of b, looping over short writes.
+func writeFull(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return nil
 }
 
 type closeWriter interface {

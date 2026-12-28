@@ -152,6 +152,21 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			}
 			h.DialTimeout = caddy.Duration(timeout)
 
+		case "idle_timeout":
+			args := d.RemainingArgs()
+			if len(args) != 1 {
+				return d.ArgErr()
+			}
+			timeout, err := caddy.ParseDuration(args[0])
+			if err != nil {
+				return d.ArgErr()
+			}
+			if timeout < 0 {
+				return d.Err("idle_timeout cannot be negative.")
+			}
+			idleTimeout := caddy.Duration(timeout)
+			h.IdleTimeout = &idleTimeout
+
 		case "max_idle_conns":
 			args := d.RemainingArgs()
 			if len(args) != 1 {
