@@ -1,0 +1,163 @@
+# Build Caddy (linux-amd64) with the forked forwardproxy.
+# Daily schedule checks upstream for newer Caddy/plugin versions;
+# rebuilds and releases only when something changed.
+# Pins live in caddy-build-config.env at the repo root.
+name: Build Caddy linux-amd64
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Daily 06:30 Beijing time (22:30 UTC)
+    - cron: '30 22 * * *'
+  push:
+    branches: [naive]
+    paths: ['caddy-build-config.env']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-caddy
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Load pins and check for updates
+        id: pins
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          source ./caddy-build-config.env
+
+          latest_release() {
+            curl -fsSL "https://api.github.com/repos/$1/releases/latest" \
+              | grep '"tag_name"' | head -1 | cut -d'"' -f4
+          }
+          latest_module() {
+            curl -fsSL "https://proxy.golang.org/$1/@latest" \
+              | sed -n 's/.*"Version":"\([^"]*\)".*/\1/p'
+          }
+
+          NEW_CADDY=$(latest_release caddyserver/caddy)
+          NEW_L4=$(latest_release mholt/caddy-l4)
+          NEW_DNS=$(latest_module github.com/caddy-dns/cloudflare)
+          NEW_CFIP=$(latest_module 'github.com/!weidi!deng/caddy-cloudflare-ip')
+          NEW_JSONC=$(latest_module github.com/caddyserver/jsonc-adapter)
+          NEW_FP=$(git rev-parse HEAD)
+
+          changed=false
+          update() { # name old new
+            if [ -n "$3" ] && [ "$2" != "$3" ]; then
+              echo "$1: $2 -> $3"
+              sed -i "s|^$1=.*|$1=$3|" caddy-build-config.env
+              changed=true
+            fi
+          }
+          update CADDY_VERSION "$CADDY_VERSION" "$NEW_CADDY"
+          update CADDY_L4_VERSION "$CADDY_L4_VERSION" "$NEW_L4"
+          update CADDY_DNS_CLOUDFLARE_VERSION "$CADDY_DNS_CLOUDFLARE_VERSION" "$NEW_DNS"
+          update CLOUDFLARE_IP_VERSION "$CLOUDFLARE_IP_VERSION" "$NEW_CFIP"
+          update JSONC_ADAPTER_VERSION "$JSONC_ADAPTER_VERSION" "$NEW_JSONC"
+          update FORWARDPROXY_COMMIT "$FORWARDPROXY_COMMIT" "$NEW_FP"
+
+          if [ "$changed" = true ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add caddy-build-config.env
+            git commit -m "chore: update caddy build pins"
+            git push
+          fi
+
+          source ./caddy-build-config.env
+          {
+            echo "changed=$changed"
+            echo "caddy_version=$CADDY_VERSION"
+            echo "forwardproxy_commit=$FORWARDPROXY_COMMIT"
+            echo "cloudflare_ip_version=$CLOUDFLARE_IP_VERSION"
+            echo "caddy_dns_cloudflare_version=$CADDY_DNS_CLOUDFLARE_VERSION"
+            echo "caddy_l4_version=$CADDY_L4_VERSION"
+            echo "jsonc_adapter_version=$JSONC_ADAPTER_VERSION"
+            echo "go_version=$GO_VERSION"
+            echo "xcaddy_version=$XCADDY_VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+          # Schedule runs build only on change; manual/push always build.
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$changed" != true ]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "No upstream updates; skipping build."
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Go
+        if: steps.pins.outputs.should_build == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.pins.outputs.go_version }}
+
+      - name: Build Caddy
+        if: steps.pins.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          go install github.com/caddyserver/xcaddy/cmd/xcaddy@${{ steps.pins.outputs.xcaddy_version }}
+          mkdir -p release-tmp
+          GOOS=linux GOARCH=amd64 ~/go/bin/xcaddy build ${{ steps.pins.outputs.caddy_version }} \
+            --with github.com/caddyserver/forwardproxy=github.com/aab11bcc2233/forwardproxy@${{ steps.pins.outputs.forwardproxy_commit }} \
+            --with github.com/WeidiDeng/caddy-cloudflare-ip@${{ steps.pins.outputs.cloudflare_ip_version }} \
+            --with github.com/caddy-dns/cloudflare@${{ steps.pins.outputs.caddy_dns_cloudflare_version }} \
+            --with github.com/mholt/caddy-l4@${{ steps.pins.outputs.caddy_l4_version }} \
+            --with github.com/caddyserver/jsonc-adapter@${{ steps.pins.outputs.jsonc_adapter_version }} \
+            --output ./release-tmp/caddy-linux-amd64
+          cd release-tmp
+          sha256sum caddy-linux-amd64 > caddy-linux-amd64.sha256
+          ./caddy-linux-amd64 version || true
+          ./caddy-linux-amd64 list-modules | grep -E 'forward_proxy|jsonc|cloudflare|l4' || true
+
+      - name: Publish Release
+        if: steps.pins.outputs.should_build == 'true'
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.pins.outputs.caddy_version }}-$(date -u +%Y%m%d)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            TAG="${TAG}-${{ github.run_number }}"
+          fi
+          cat > notes.md <<EOF
+          Caddy ${{ steps.pins.outputs.caddy_version }} linux-amd64
+
+          - forwardproxy (fork): ${{ steps.pins.outputs.forwardproxy_commit }}
+          - caddy-cloudflare-ip: ${{ steps.pins.outputs.cloudflare_ip_version }}
+          - caddy-dns/cloudflare: ${{ steps.pins.outputs.caddy_dns_cloudflare_version }}
+          - caddy-l4: ${{ steps.pins.outputs.caddy_l4_version }}
+          - jsonc-adapter: ${{ steps.pins.outputs.jsonc_adapter_version }}
+          EOF
+          gh release create "$TAG" \
+            release-tmp/caddy-linux-amd64 \
+            release-tmp/caddy-linux-amd64.sha256 \
+            --title "Caddy $TAG" --notes-file notes.md
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "url=https://github.com/${{ github.repository }}/releases/tag/$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Notify Telegram (success)
+        if: success() && steps.pins.outputs.should_build == 'true'
+        run: |
+          curl -fsSL -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            -d chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
+            --data-urlencode "text=Caddy 构建成功: ${{ steps.release.outputs.tag }}
+          ${{ steps.release.outputs.url }}"
+
+      - name: Notify Telegram (failure)
+        if: failure()
+        run: |
+          curl -fsSL -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            -d chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
+            --data-urlencode "text=Caddy 构建失败: ${{ github.workflow }} #${{ github.run_number }}
+          https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
